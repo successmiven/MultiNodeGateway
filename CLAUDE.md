@@ -75,6 +75,7 @@ resources/        图标：app.ico（rc.exe 编进 EXE）+ app_icon.png（经 ic
 - 从 DB 读的设置值一律走 `toInt()` 容错，别直接 `std::stoi`。
 - `QJsonObject`/`QJsonArray` 的 getter 按值返回，遍历前先绑到具名局部变量（否则是两个临时对象的迭代器，UB）。
 - 换图标要同时改两个文件：`resources/app.ico`（EXE/资源管理器图标，走 rc.exe）和 `resources/app_icon.png`（标题栏/任务栏图标，走 qrc 内嵌）。CMake 已开 `CMAKE_AUTORCC` 并定位 anaconda 的 rcc，改 png 后重新构建即生效。
+- 发布约定：公开仓库 `github.com/successmiven/MultiNodeGateway`（默认分支 master）。发布 = 把 `build/Release` 的运行时内容收进 `dist/`（exe + 全部 dll + platforms/imageformats/styles/iconengines + vc_redist，不含 CMake 中间产物）→ `Compress-Archive` 成 `MultiNodeGateway-windows-x64.zip`（已 gitignore，只作为 Release 资产）→ `gh release create vX.Y.Z <zip>`。仓库里**不放**构建产物、截图、gateway.db、dsh-toolbox 快照（见 .gitignore）。
 
 ## tools/ 验收脚本
 
