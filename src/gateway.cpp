@@ -1316,22 +1316,41 @@ void Gateway::handleCompletion(const std::string& body, httplib::Response& res,
         return;
     }
     // The client-supplied model is informational for routing *unless* it
-    // matches a model_map public_name. A binding is (public alias -> one node +
-    // one upstream model): asking for that alias must land on that node first,
-    // even when another enabled node has a better priority. Unknown values
-    // (placeholders like "gpt-4", "default", raw upstream ids) still fall back
-    // to plain priority routing.
+    // matches a model_map public_name (or a bound upstream model id). A binding
+    // is (public alias -> one node + one upstream model): asking for that alias
+    // is anchored to that node — it is the ONLY candidate, even when another
+    // enabled node has a better priority, and even when the bound node cannot
+    // serve. Never drift to an unrelated node: that would silently answer with
+    // a different model. Unknown values (placeholders like "gpt-4", "default")
+    // still fall back to plain priority routing with failover.
     std::string requestedModel = req.value("model", "");
     bool stream = req.value("stream", false);
+
+    // Builds an API-appropriate error body (Anthropic clients expect
+    // {"type":"error","error":{...}}; OpenAI clients expect {"error":{...}}).
+    auto setErrorResponse = [&](int code, const std::string& msg) {
+        res.status = code;
+        if (logicalApi == "/messages") {
+            const std::string etype = code == 400 ? "invalid_request_error"
+                                    : code == 401 ? "authentication_error"
+                                    : code == 429 ? "rate_limit_error"
+                                    : "api_error";
+            res.set_content("{\"type\":\"error\",\"error\":{\"type\":\"" + etype +
+                            "\",\"message\":" + json(msg).dump() + "}}", "application/json");
+        } else {
+            res.set_content("{\"error\":{\"message\":" + json(msg).dump() + "}}", "application/json");
+        }
+    };
 
     auto maps = db_->listModelMaps();
     int wantNodeId = 0;
     std::string wantUpstream;
     if (!requestedModel.empty()) {
         // Exact public alias first; then accept the upstream model id itself
-        // (some clients list/use the raw model rather than the alias).
+        // (some clients list/use the raw model rather than the alias). A map
+        // row with node_id 0 is not a real binding and is ignored.
         for (auto& m : maps) {
-            if (m.publicName == requestedModel && !m.upstreamModel.empty()) {
+            if (m.publicName == requestedModel && m.nodeId > 0 && !m.upstreamModel.empty()) {
                 wantNodeId = m.nodeId;
                 wantUpstream = m.upstreamModel;
                 break;
@@ -1339,7 +1358,7 @@ void Gateway::handleCompletion(const std::string& body, httplib::Response& res,
         }
         if (wantNodeId == 0) {
             for (auto& m : maps) {
-                if (m.upstreamModel == requestedModel && !m.upstreamModel.empty()) {
+                if (m.upstreamModel == requestedModel && m.nodeId > 0 && !m.upstreamModel.empty()) {
                     wantNodeId = m.nodeId;
                     wantUpstream = m.upstreamModel;
                     break;
@@ -1361,30 +1380,45 @@ void Gateway::handleCompletion(const std::string& body, httplib::Response& res,
     };
 
     std::vector<std::shared_ptr<NodeState>> cands;
+    std::string blockReason;   // set when a model-matched node cannot serve
     {
         std::lock_guard<std::mutex> lk(nodesMu_);
         int64_t now = NowMs();
-        for (auto& p : nodes_) {
-            if (!p->node.enabled) continue;
-            if (p->failUntil.load() > now) continue;   // cooling down
-            cands.push_back(p);
-        }
-        // Tie-break equal priorities by id so the order matches the node table
-        // and does not depend on std::sort's unspecified ordering.
-        std::sort(cands.begin(), cands.end(),
-                  [](const std::shared_ptr<NodeState>& a, const std::shared_ptr<NodeState>& b) {
-                      if (a->node.priority != b->node.priority)
-                          return a->node.priority < b->node.priority;
-                      return a->node.id < b->node.id;
-                  });
-        // Model-matched node goes first; the remaining enabled nodes stay as
-        // ordered failover candidates. If the matched node is disabled or in
-        // cooldown it is absent from cands and routing falls back to priority.
         if (wantNodeId > 0) {
-            std::stable_partition(cands.begin(), cands.end(),
-                [wantNodeId](const std::shared_ptr<NodeState>& p) {
-                    return p->node.id == wantNodeId;
-                });
+            // Anchored: only the bound node may serve this request.
+            bool found = false;
+            for (auto& p : nodes_) {
+                if (p->node.id != wantNodeId) continue;
+                found = true;
+                if (!p->node.enabled) {
+                    blockReason = "model '" + requestedModel + "' is bound to node '" +
+                                  p->node.name + "', which is disabled";
+                } else {
+                    // Cooldown is deliberately ignored here: with failover
+                    // forbidden there is nothing to fall back to, so try the
+                    // node again instead of rejecting while it may have recovered.
+                    cands.push_back(p);
+                }
+                break;
+            }
+            if (!found) {
+                blockReason = "model '" + requestedModel + "' is bound to node id " +
+                              std::to_string(wantNodeId) + ", which no longer exists";
+            }
+        } else {
+            for (auto& p : nodes_) {
+                if (!p->node.enabled) continue;
+                if (p->failUntil.load() > now) continue;   // cooling down
+                cands.push_back(p);
+            }
+            // Tie-break equal priorities by id so the order matches the node
+            // table and does not depend on std::sort's unspecified ordering.
+            std::sort(cands.begin(), cands.end(),
+                      [](const std::shared_ptr<NodeState>& a, const std::shared_ptr<NodeState>& b) {
+                          if (a->node.priority != b->node.priority)
+                              return a->node.priority < b->node.priority;
+                          return a->node.id < b->node.id;
+                      });
         }
     }
 
@@ -1394,11 +1428,12 @@ void Gateway::handleCompletion(const std::string& body, httplib::Response& res,
     log.reqBody = body;
 
     if (cands.empty()) {
-        res.status = 503;
-        res.set_content("{\"error\":{\"message\":\"no available nodes\"}}", "application/json");
+        const int code = 503;
+        const std::string msg = blockReason.empty() ? std::string("no available nodes") : blockReason;
+        setErrorResponse(code, msg);
         log.ts = NowMs();
-        log.status = 503;
-        log.error = "no available nodes";
+        log.status = code;
+        log.error = msg;
         db_->logRequest(log);
         return;
     }
@@ -1629,18 +1664,7 @@ void Gateway::handleCompletion(const std::string& body, httplib::Response& res,
     } else {
         int code = finalStatus >= 400 ? finalStatus : 502;
         const std::string msg = finalError.substr(0, 500);
-        res.status = code;
-        if (logicalApi == "/messages") {
-            // Anthropic clients expect {"type":"error","error":{...}}.
-            const std::string etype = code == 400 ? "invalid_request_error"
-                                    : code == 401 ? "authentication_error"
-                                    : code == 429 ? "rate_limit_error"
-                                    : "api_error";
-            res.set_content("{\"type\":\"error\",\"error\":{\"type\":\"" + etype +
-                            "\",\"message\":" + json(msg).dump() + "}}", "application/json");
-        } else {
-            res.set_content("{\"error\":{\"message\":" + json(msg).dump() + "}}", "application/json");
-        }
+        setErrorResponse(code, msg);
         log.status = code;
         log.error = finalError.substr(0, 1000);
         if (log.respBody.empty()) log.respBody = finalError;
