@@ -1,0 +1,20 @@
+# build output / release package (generated; attached to GitHub Releases instead)
+build/
+dist/
+MultiNodeGateway-windows-x64.zip
+
+# local verification screenshots (historical artifacts)
+*.png
+
+# local-only DeepSeek Harness profile snapshots
+dsh-toolbox-fix-backup-*/
+dsh-toolbox-upgrade-*/
+
+# prebuilt side project (source + build.bat are committed, exe is not)
+DshLauncher/DshLauncher.exe
+
+# misc
+tetris.html
+*.db
+*.db-wal
+*.db-shm

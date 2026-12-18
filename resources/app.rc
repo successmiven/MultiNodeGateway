@@ -1,0 +1,3 @@
+// Windows executable icon resource (Explorer / taskbar file icon).
+// Compiled by MSVC's rc.exe; the .ico sits next to this file.
+IDI_ICON1 ICON "app.ico"
