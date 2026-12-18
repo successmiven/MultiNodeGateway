@@ -45,7 +45,7 @@ third_party/      httplib.h（已打本地补丁）、json.hpp（经 src/njson.h
 resources/        图标：app.ico（rc.exe 编进 EXE）+ app_icon.png（经 icon.qrc/AUTORCC 内嵌给 setWindowIcon）
 ```
 
-数据文件在 `%APPDATA%\MultiNodeGateway\gateway.db`（WAL 模式）。表：`nodes`、`model_map`、`requests`、`settings`。
+数据文件在 `%APPDATA%\MultiNodeGateway\gateway.db`（WAL 模式）。表：`nodes`、`model_map`、`requests`、`settings`。运行日志在同目录 `gateway.log`（5MB 滚动 4 份，记录启停/请求摘要/流 start-end/异常；程序无控制台且本机 WER 禁用，闪退排查全靠它）。程序有单实例锁（命名互斥量），双开会弹窗退出。
 
 ### 核心设计决策（读多个文件才能理解的部分）
 
@@ -55,6 +55,7 @@ resources/        图标：app.ico（rc.exe 编进 EXE）+ app_icon.png（经 ic
 - **`/v1/models` 只列出绑定到启用节点的模型**（禁用节点的映射会被过滤，避免客户端选到不可用模型）。
 - **节点协议差异**：`openai` 走 `{base}/chat/completions` 或 `{base}/responses` + `Authorization: Bearer`；`anthropic` 走 `{base}/v1/messages` + `x-api-key` + `anthropic-version: 2023-06-01`，且 `max_tokens` 必填（缺失自动补 4096）。Anthropic 流式以 `message_stop` 结束，没有 `[DONE]`；usage 字段是 `input_tokens`/`output_tokens`。
 - **流式转发是"探针 + 真实请求"两段**：探针（`probeOnly=true`）只为确认上游 200，拿到状态码后立刻中断 body（若把 body 读完等于让模型生成两遍，延迟翻倍）。注意探针分支里 `cli.Post()` 会因中断返回错误，不能当连接失败处理，否则节点被误冷却。真实请求通过 httplib 的 chunked content provider 透传；provider **必须 `sink.done()` 后 `return true`**（`return false` 会走 Canceled 分支：客户端收不到结束、日志停在"进行中"）。provider/releaser 在 handler 返回后才执行，状态必须用 `shared_ptr` 按值捕获。
+- **provider 里抛异常 = 静默闪退**：chunked provider/releaser 在 httplib 工作线程执行，且位于 `routing()` 的 try/catch **之外**（响应体在 routing 返回后才写）。provider 内部必须自己 try/catch（含 `forwardToNode` 的 `body.dump()`），服务端注册 `set_exception_handler` 兜底。同理 `Gateway::stop()` 必须等在途流结束（`inFlight_` 计数）再销毁 server——否则工作线程里的 provider 还拿着已析构 Gateway 的裸 `this`，堆崩溃且无系统记录。
 - **流式日志开始时 INSERT（`finished=0`）、结束时 update**，不能只在 releaser 里写（客户端断开时 releaser 可能不触发）。进行中的流通过 `Gateway::activeStreams()` 暴露内存实时计数器（bytes/textChars），UI 每秒轮询显示。
 - **所有上游 HTTP 客户端必须走 `splitUrl()` + `makeClient()`**，不要自己 new `httplib::Client`：前者因为 httplib 的 Client 构造正则不接受带路径的 URL；后者按 scheme 选 `SSLClient`（https 必需，注意 `SSLClient` 继承自 `ClientImpl` 而非 `Client`，返回类型是 `unique_ptr<httplib::ClientImpl>`）。服务端证书校验已关闭（自建端点证书常不受信）。
 - **SSE usage 解析必须逐行增量**（维护行缓冲，遇 `\n` 解析）：Responses API 的 `response.completed` 单行可达 40KB+，"保留尾部 N KB 再扫"的滚动窗口会把 JSON 切碎导致 usage 静默丢失。终止事件 `[DONE]` / `message_stop` / `response.completed|incomplete` 都要接受。

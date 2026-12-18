@@ -4,6 +4,94 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <algorithm>
+#include <cstdio>
+#include <cstdarg>
+
+// ── file logging ───────────────────────────────────────────────────────────
+// The exe has no console, WER is disabled on this machine, so a crash used to
+// leave no trace. Every interesting event goes to gateway.log next to the DB.
+namespace {
+LogFile* g_log = nullptr;
+std::mutex g_logMu;
+}
+
+void glogInit(const std::string& dir) {
+    std::lock_guard<std::mutex> lk(g_logMu);
+    g_log = new LogFile(dir + "/gateway.log");
+    char host[MAX_COMPUTERNAME_LENGTH + 1] = {};
+    DWORD hostLen = sizeof(host);
+    GetComputerNameA(host, &hostLen);
+    g_log->write("==== MultiNodeGateway v1.0.3 pid=" + std::to_string(GetCurrentProcessId()) +
+                 " started " + std::to_string(NowMs()) + " ====");
+}
+
+void glog(const std::string& line) {
+    LogFile* f;
+    { std::lock_guard<std::mutex> lk(g_logMu); f = g_log; }
+    if (f) f->write(line);
+}
+
+LogFile::LogFile(const std::string& path) : path_(path) {
+    rotateIfNeeded();
+    file_ = CreateFileA(path_.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file_ != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER sz{};
+        GetFileSizeEx(file_, &sz);
+        size_ = (int64_t)sz.QuadPart;
+    }
+}
+
+LogFile::~LogFile() {
+    if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
+}
+
+void LogFile::rotateIfNeeded() {
+    // Rotate at 5 MB, keeping four generations: gateway.log, .1 ... .4.
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExA(path_.c_str(), GetFileExInfoStandard, &fad)) return;
+    LARGE_INTEGER sz{};
+    sz.LowPart = fad.nFileSizeLow;
+    sz.HighPart = fad.nFileSizeHigh;
+    if (sz.QuadPart < 5 * 1024 * 1024) return;
+    for (int i = 3; i >= 1; --i) {
+        std::string src = path_ + "." + std::to_string(i);
+        std::string dst = path_ + "." + std::to_string(i + 1);
+        DeleteFileA(dst.c_str());
+        MoveFileExA(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+    DeleteFileA((path_ + ".1").c_str());
+    MoveFileExA(path_.c_str(), (path_ + ".1").c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
+void LogFile::write(const std::string& line) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (file_ == INVALID_HANDLE_VALUE) {
+        // First write after construction failed (locked file?): retry lazily.
+        file_ = CreateFileA(path_.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file_ == INVALID_HANDLE_VALUE) return;
+    }
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char ts[32];
+    sprintf_s(ts, "%04d-%02d-%02d %02d:%02d:%02d.%03d ", st.wYear, st.wMonth, st.wDay,
+              st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    std::string out(ts);
+    out += line;
+    out += "\r\n";
+    DWORD written = 0;
+    WriteFile(file_, out.data(), (DWORD)out.size(), &written, nullptr);
+    size_ += written;
+    if (size_ > 5 * 1024 * 1024) {
+        CloseHandle(file_);
+        file_ = INVALID_HANDLE_VALUE;
+        size_ = 0;
+        rotateIfNeeded();
+        file_ = CreateFileA(path_.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+}
 
 Gateway::Gateway(std::shared_ptr<Db> db) : db_(std::move(db)) {}
 
@@ -21,6 +109,7 @@ void Gateway::reloadNodes() {
     // still in flight holds its own shared_ptr and stays safe.
     nodes_.clear();
     for (auto& n : list) nodes_.push_back(std::make_shared<NodeState>(n));
+    glog("reloadNodes: " + std::to_string(list.size()) + " nodes loaded");
 }
 
 std::vector<Node> Gateway::nodes() {
@@ -66,6 +155,22 @@ bool Gateway::start() {
     server_->set_read_timeout(300, 0);
     server_->set_write_timeout(300, 0);
     server_->set_payload_max_length(64ull * 1024 * 1024);
+    // httplib guards routing() with try/catch, but the response body (chunked
+    // provider + releaser) is written AFTER that try/catch returns, so an
+    // exception thrown there would escape into the worker thread and silently
+    // terminate the process. The exception handler also fires for those paths
+    // when set (httplib re-checks it); register one to log and 500 instead.
+    server_->set_exception_handler([](const httplib::Request& req, httplib::Response& res,
+                                      std::exception_ptr ep) {
+        std::string what = "unknown";
+        try { std::rethrow_exception(ep); }
+        catch (const std::exception& e) { what = e.what(); }
+        catch (...) {}
+        glog(std::string("EXCEPTION in handler ") + req.method + " " + req.path + ": " + what);
+        res.status = 500;
+        res.set_content("{\"error\":{\"message\":\"internal exception: " + what + "\"}}",
+                        "application/json");
+    });
     server_->set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) -> httplib::Server::HandlerResponse {
         std::string key;
         { std::lock_guard<std::mutex> lk(cfgMu_); key = cfg_.authKey; }
@@ -89,10 +194,12 @@ bool Gateway::start() {
     });
     std::string addr; int port;
     { std::lock_guard<std::mutex> lk(cfgMu_); addr = cfg_.bindAddr; port = cfg_.port; }
+    glog("start: listening on " + addr + ":" + std::to_string(port));
     worker_ = std::thread([this, addr, port]() {
         bool ok = server_->listen(addr, port);
         if (!ok) {
             lastError_ = "bind failed (" + addr + ":" + std::to_string(port) + ")";
+            glog("start: " + lastError_);
             running_.store(false);
             return;
         }
@@ -111,6 +218,13 @@ void Gateway::stop() {
     if (server_) server_->stop();
     running_.store(false);
     if (worker_.joinable()) worker_.join();
+    // Give streams in flight a moment to finish before the server (and with it
+    // the worker threads running their providers) goes away. Without this a
+    // restart while streaming can destroy the Gateway while a provider still
+    // dereferences `this` (heap crash inside a worker thread).
+    for (int i = 0; i < 50 && inFlight_.load() > 0; ++i) Sleep(100);
+    if (inFlight_.load() > 0)
+        glog("stop: " + std::to_string(inFlight_.load()) + " stream(s) still active");
     server_.reset();
 }
 
@@ -1145,7 +1259,16 @@ int Gateway::forwardToNode(NodeState& ns, const json& req, const std::string& lo
         // Anthropic requires max_tokens; OpenAI's chat API treats it as optional.
         if (!body.contains("max_tokens")) body["max_tokens"] = 4096;
     }
-    std::string payload = body.dump();
+    std::string payload;
+    try {
+        payload = body.dump();
+    } catch (const std::exception& e) {
+        // A request body carrying e.g. an invalid UTF-8 sequence makes nlohmann
+        // throw on dump(); without this the exception would escape into the
+        // chunked provider's worker thread and silently kill the process.
+        *err = std::string("request dump failed: ") + e.what();
+        return 502;
+    }
 
     httplib::Headers headers = {
         {"Content-Type", "application/json"},
@@ -1435,6 +1558,8 @@ void Gateway::handleCompletion(const std::string& body, httplib::Response& res,
         log.status = code;
         log.error = msg;
         db_->logRequest(log);
+        glog("req: " + logicalApi + " model=" + requestedModel + " -> " + std::to_string(code) +
+             " (" + msg.substr(0, 120) + ")");
         return;
     }
 
@@ -1567,6 +1692,10 @@ void Gateway::handleCompletion(const std::string& body, httplib::Response& res,
             }
             auto liveSelf = this;
             auto liveId = rowId;
+            inFlight_.fetch_add(1);
+            glog("stream start: row=" + std::to_string(rowId) + " node=" + nodeName +
+                 " model=" + requestedModel + " -> " + sModel + " req=" +
+                 std::to_string(log.reqBody.size()) + "B conv=" + std::to_string((int)dir));
 
             res.status = 200;
             res.set_header("Cache-Control", "no-cache");
@@ -1579,13 +1708,24 @@ void Gateway::handleCompletion(const std::string& body, httplib::Response& res,
                     // sink.done() and return true — returning false instead would
                     // mark the response as Error::Canceled, which skips the
                     // terminating chunk and never runs the releaser.
-                    if (st->done) { sink.done(); return true; }
-                    st->done = true;
+                    // Everything below is wrapped: this runs in an httplib worker
+                    // thread outside routing()'s try/catch, so an exception would
+                    // terminate the process silently.
+                    bool first = false;
+                    {
+                        std::lock_guard<std::mutex> lk(st->mu);
+                        if (!st->done) { st->done = true; first = true; }
+                    }
+                    if (!first) { sink.done(); return true; }
 
                     // Tee the stream into st->resp so the log keeps what the
                     // client actually receives, while still relaying downstream.
                     // With conversion active, what is recorded is the converted
                     // stream (the client's dialect), not the raw upstream bytes.
+                    // st->mu is held for the whole run: the forwardToNode reader
+                    // thread calls `record` concurrently with whatever else the
+                    // stream state sees.
+                    std::lock_guard<std::mutex> lk(st->mu);
                     auto record = [&sink, st](const char* d, size_t n) -> bool {
                         if (st->resp.size() < StreamState::kRespCap) {
                             st->resp.append(d, n);
@@ -1609,13 +1749,19 @@ void Gateway::handleCompletion(const std::string& body, httplib::Response& res,
                     } else {
                         out.write = record;
                     }
-                    forwardToNode(*bodyNs, *reqCopy, *pathCopy, true, &out,
-                                  st->err.get(), &st->promptTok, &st->complTok,
-                                  /*probeOnly=*/false,
-                                  &st->bytes, &st->textChars);
+                    try {
+                        forwardToNode(*bodyNs, *reqCopy, *pathCopy, true, &out,
+                                      st->err.get(), &st->promptTok, &st->complTok,
+                                      /*probeOnly=*/false,
+                                      &st->bytes, &st->textChars);
+                    } catch (const std::exception& e) {
+                        glog(std::string("stream provider exception: ") + e.what());
+                    } catch (...) {
+                        glog("stream provider exception: unknown");
+                    }
                     // Flush terminating events (message_stop / [DONE]) even if
                     // the upstream ended abruptly, so the client never hangs.
-                    if (conv) conv->finish();
+                    try { if (conv) conv->finish(); } catch (...) {}
                     return true;
                 },
                 [dbCopy, logCopy, st, rowIdCopy, liveSelf, liveId](bool) {
@@ -1628,10 +1774,19 @@ void Gateway::handleCompletion(const std::string& body, httplib::Response& res,
                     l.status = 200;
                     l.promptTokens = st->promptTok;
                     l.completionTokens = st->complTok;
-                    l.respBody = st->resp;
+                    {
+                        std::lock_guard<std::mutex> lk(st->mu);
+                        l.respBody = st->resp;
+                    }
                     l.finished = true;
                     if (!st->err->empty()) l.error = *st->err;
                     dbCopy->updateRequest(l);
+                    liveSelf->inFlight_.fetch_sub(1);
+                    glog("stream end: row=" + std::to_string(*rowIdCopy) +
+                         " tokens=" + std::to_string(l.promptTokens) + "/" +
+                         std::to_string(l.completionTokens) +
+                         " resp=" + std::to_string(l.respBody.size()) + "B" +
+                         (l.error.empty() ? "" : " err=" + l.error.substr(0, 200)));
                 });
             return;
         }
@@ -1661,6 +1816,9 @@ void Gateway::handleCompletion(const std::string& body, httplib::Response& res,
         log.promptTokens = ptok;
         log.completionTokens = ctok;
         log.respBody = respBody;
+        glog("req: " + logicalApi + " model=" + requestedModel + " -> node=" + served->node.name +
+             " upmodel=" + servedModel + " tokens=" + std::to_string(ptok) + "/" +
+             std::to_string(ctok) + " resp=" + std::to_string(respBody.size()) + "B");
     } else {
         int code = finalStatus >= 400 ? finalStatus : 502;
         const std::string msg = finalError.substr(0, 500);
@@ -1668,6 +1826,8 @@ void Gateway::handleCompletion(const std::string& body, httplib::Response& res,
         log.status = code;
         log.error = finalError.substr(0, 1000);
         if (log.respBody.empty()) log.respBody = finalError;
+        glog("req: " + logicalApi + " model=" + requestedModel + " -> " +
+             std::to_string(code) + " (" + msg.substr(0, 160) + ")");
     }
     db_->logRequest(log);
 }

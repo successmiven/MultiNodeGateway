@@ -1173,6 +1173,21 @@ int main(int argc, char* argv[]) {
     // window, its dialogs and the taskbar. The .exe file icon comes from
     // resources/app.rc (compiled by rc.exe).
     app.setWindowIcon(QIcon(":/app_icon.png"));
+
+    // Single-instance lock: two processes racing for the same port and the same
+    // WAL database produced confusing half-dead states (the old crash mystery).
+    // A named mutex held for the process lifetime makes the second launch pop a
+    // message and exit.
+    HANDLE singleInstance = CreateMutexA(nullptr, TRUE, "Local\\MultiNodeGatewaySingleInstance");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        QMessageBox::information(nullptr, "MultiNode Gateway",
+            QStringLiteral("\u5DF2\u6709\u4E00\u4E2A MultiNode Gateway \u5728\u8FD0\u884C\uFF0C"
+                           "\u8BF7\u770B\u4EFB\u52A1\u680F\u56FE\u6807\u3002"));
+        return 0;
+    }
+    // Rotating file log next to gateway.db: the exe has no console and WER is
+    // disabled on this machine, so silent exits used to leave no trace at all.
+    glogInit(DbDir());
     QFont f = app.font(); f.setPointSize(10); app.setFont(f);
     app.setStyleSheet(R"(
         * { font-size: 13px; }
@@ -1193,12 +1208,14 @@ int main(int argc, char* argv[]) {
 
     std::string dbPath = DbDir() + "/gateway.db";
     g_db = std::make_shared<Db>(dbPath);
+    glog("db opened: " + dbPath);
 
     MainWindow w(nullptr);
     w.show();
     int rc = app.exec();
     if (g_gw) g_gw->stop();
     g_gw.reset();
+    glog("exit");
     return rc;
 }
 

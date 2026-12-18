@@ -40,6 +40,28 @@ UrlParts splitUrl(const std::string& url);
 // HTTP to the TLS port ("The plain HTTP request was sent to HTTPS port").
 std::unique_ptr<httplib::ClientImpl> makeClient(const UrlParts& up);
 
+// ── file logging ───────────────────────────────────────────────────────────
+// A WIN32 target has no stdout/stderr, and this machine's Windows Error
+// Reporting is disabled (no WER events, no CrashDumps), so silent exits left
+// no trace at all. LogFile keeps a rotating plain-text log next to gateway.db
+// (%APPDATA%\MultiNodeGateway\gateway.log, gateway.log.1..gateway.log.4) that
+// records the startup banner, service start/stop, node reloads, every request
+// and every uncaught exception. Call logLine() from anywhere; it is thread-safe.
+class LogFile {
+public:
+    explicit LogFile(const std::string& path);
+    ~LogFile();
+    void write(const std::string& line);
+private:
+    void rotateIfNeeded();
+    std::mutex mu_;
+    std::string path_;
+    HANDLE file_ = INVALID_HANDLE_VALUE;
+    int64_t size_ = 0;
+};
+void glogInit(const std::string& dir);
+void glog(const std::string& line);
+
 class Gateway {
 public:
     explicit Gateway(std::shared_ptr<Db> db);
@@ -123,6 +145,11 @@ private:
         int64_t rowId = 0;
         std::atomic<int64_t> bytes{0};
         std::atomic<int64_t> textChars{0};   // characters of produced text
+        // Guards `done` plus the provider's write cursor: the upstream reader
+        // thread (forwardToNode's ContentReceiver) and the httplib writer loop
+        // run concurrently — without this they raced on done/resp and could
+        // double-write or corrupt the shared strings.
+        std::mutex mu;
     };
 
     // One attempt against one node, forwarding to the node's endpoint for
@@ -162,4 +189,7 @@ private:
     std::thread worker_;
     std::atomic<bool> running_{false};
     std::string lastError_;
+    // In-flight stream count. stop() waits (bounded) for streams to finish so a
+    // restart cannot destroy the Gateway out from under a running provider.
+    std::atomic<int> inFlight_{0};
 };

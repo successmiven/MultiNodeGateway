@@ -259,6 +259,28 @@ tools/            验证脚本（python/ps1），见 §7
 
 图标：`resources/app.ico`（rc.exe 编进 EXE，资源管理器/任务栏）+ `resources/app_icon.png`（经 `icon.qrc` + AUTORCC 内嵌，`QApplication::setWindowIcon` 用于标题栏）。图案是"中心枢纽 + 5 个彩色节点"，对应多节点中转的语义。CMake 已开 `CMAKE_AUTORCC` 并定位 anaconda 的 rcc。
 
+### 第十四轮需求（用户反馈，已完成）：莫名其妙的闪退 —— 加日志 + 修崩溃窗口
+
+用户反馈程序"莫名其妙闪退"。排查结论与修复：
+
+**排查过程**（本机 WER 被禁用 → 无事件、无 dump，只能间接取证）：
+- `gateway.db` 的 requests 表有两段长时间空洞（14:40→16:10、16:10→16:42），每段开头都卡着一条 `finished=0` 的流式请求——进程死在流中间。其中 16:10 是测试脚本杀的旧进程；16:42 那次是用户手动重启。
+- 库里全部请求/响应正文 UTF-8 校验通过（排除 dump 抛异常的主路径）；当时进程仅 ~60-85MB（排除内存）；事件日志无崩溃记录。
+- 代码审查锁定了能解释闪退的三个真实缺陷（都只在流式路径上触发，与日志空洞形态吻合）：
+  1. **服务重启/停止时的悬垂 `this`**：流式 chunked provider 在 httplib 工作线程里跑，`stop()` 里 `server_.reset()` 会销毁线程池并 join 工作线程，但工作线程当时正在执行的 provider 捕获的是裸 `this`（还要读 `cfgMu_`/`db_`）。`stop()` 不等待在途流结束 → 析构与 provider 并发 → 堆崩溃。点"停止服务"再马上"启动服务"（或关窗口瞬间有流在跑）就中招。
+  2. **provider 里无保护的异常出口**：`handleCompletion` 的流式分支里 `forwardToNode`（含 `body.dump()`）在 provider lambda 内被调用，位于 httplib `routing()` 的 try/catch **之外**（响应体是在 routing 返回后才写的）。任何异常（如 nlohmann dump 对畸形输入抛 316）都会逃出工作线程 → `std::terminate` 静默退出。
+  3. **双实例同抢一个端口**：实测两个进程可以同时 LISTENING 18201（httplib 的 SO_EXCLUSIVEADDRUSE 在 Windows 上不阻止这种场景），再叠加共享同一个 WAL 库，状态混乱且难排查。
+
+**修复**：
+- **文件日志**（新增，回答"闪退有日志吗"——之前没有，现在有了）：`%APPDATA%\MultiNodeGateway\gateway.log`，5MB 滚动保留 4 份。记录启动横幅（版本/pid）、服务启停、节点重载、每个请求一行摘要（模型/节点/token/大小/错误）、流的 start/end、handler 异常全文。`LogFile`/`glog()` 在 gateway.cpp 实现，main.cpp 里 `glogInit(DbDir())`。以后再闪退直接看这个文件最后几行。
+- **`Gateway::stop()` 等待在途流**：新增 `inFlight_` 计数（provider 建立时 +1、releaser 里 -1），stop 时最多等 5 秒让流自然结束，超过才带警告销毁。配合 main.cpp 改为**复用同一个 Gateway 实例还是新建**保持不变（stop 等待已覆盖崩溃窗口）。
+- **provider 全程 try/catch**：流式 provider 里 `forwardToNode`/`finish()` 都包了 catch 并写日志；`forwardToNode` 内 `body.dump()` 也单独 catch（返回 502 而不是崩）。
+- **httplib `set_exception_handler`**：routing() 内抛出的异常记录到日志并回 500，不再静默。
+- **单实例锁**：`CreateMutexA("Local\\MultiNodeGatewaySingleInstance")`，第二个实例弹提示框退出（实测生效）。
+- **StreamState 加 mutex**：`done` 标志改为锁内判断；`st->resp` 的读写分别在 provider（持锁全程）和 releaser（取 body 时持锁）保护，消除并发读写 std::string 的理论竞态。
+
+**验证**：用真实 1.4MB Claude Code 请求（库里存的 row 2970）重放流式+非流式均 200；连跑 3 轮"流进行中点停止→立即启动"压力测试进程存活；`test_model_routing.py` 全过；`verify_all.py` 仅两个旧断言失败（期望的映射节点被禁用，属测试数据问题非回归）；跨协议 anthropic mock 路径正常。
+
 ### 第十三轮需求（用户反馈，已完成）：按模型名匹配绑定的节点
 
 用户现象：启用了多个节点，按模型名（`model_map` 里的客户端可见名）请求时，仍走优先级最靠前的节点，而不是该模型绑定的节点（日志：`model=qwen4-2080Ti` 却被发到 `workbuddy` 并换成 `deepseek-v4.1-flash`）。
@@ -329,6 +351,9 @@ tools/            验证脚本（python/ps1），见 §7
 - **探针请求千万别把 body 读完**：流式转发前的"探针"只为拿状态码，如果在 `response_handler` 里 `return false` 中断 body，还要注意 `cli.Post()` 会因此返回错误——不能当成连接失败，否则节点会被误判故障并冷却。正确做法是在 `response_handler` 里另存 `status`，探针分支据此返回。
 - **写自动化断言时别把终态写死成 `[DONE]`**：Anthropic 上游以 `message_stop` 结束。`test_stream_terminates.py` 已改成两者都接受。
 - **改了头文件里的结构体后出现莫名 Qt/堆崩溃 → 先干净重建**（删 `build\CMakeFiles`、`build\MultiNodeGateway.dir`）。增量编译如果没跟上头文件，两边结构体布局不一致，会以"崩在 Qt 分配里"的形式暴露，很能浪费时间。
+- **流式 provider 在 httplib 工作线程里跑，且位于 `routing()` 的 try/catch 之外**：响应体是 routing 返回后才写的，provider/releaser 里抛的任何异常都会逃出线程 → `std::terminate` 静默退出。provider 内部必须自己 try/catch，服务端还要注册 `set_exception_handler` 兜底 routing 内的异常。
+- **服务 stop/restart 时不能直接销毁 server**：在途流的 provider 捕获着 Gateway 的裸 `this`，`server_.reset()` 销毁线程池时 provider 可能还在跑 → 堆崩溃。stop() 必须等在途流结束（见 `inFlight_` 计数）。另外本机 WER 被禁用，这类崩溃**不留任何系统记录**，只能靠自己的文件日志（`gateway.log`）定位。
+- **两个 MultiNodeGateway 实例可以同时绑定同一端口**（实测双 LISTENING 18201），叠加共享 WAL 库后状态混乱；已用命名互斥量做单实例锁。
 - **Qt 菜单项的 UIA `InvokePattern` 不可信**：它会直接触发 action，但 `QMenu::exec()` 不会返回该 action，于是 `if (chosen == del)` 分支不执行。验证右键菜单必须用真实鼠标左键点击菜单项位置。
 - **`QJsonObject`/`QJsonArray` 的 getter 是按值返回**：不要在 `for` 里连续调用 `doc.object()`，会拿到两个不同临时对象的迭代器（UB）。
 - **全局样式表要覆盖到每种控件**：`QTableWidget { alternate-background-color }` 不会作用于 `QTreeWidget`/`QListView`。给树/列表开交替行颜色时，要么把该控件也写进样式表，要么会得到"浅底 + 浅字"的不可读效果（深色主题下尤其明显）。
