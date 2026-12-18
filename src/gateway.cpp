@@ -1315,21 +1315,49 @@ void Gateway::handleCompletion(const std::string& body, httplib::Response& res,
         res.set_content("{\"error\":{\"message\":\"invalid json\"}}", "application/json");
         return;
     }
-    // The client-supplied model is only informational: any value is accepted and
-    // the real upstream model is decided here, per node. This lets a client send
-    // a placeholder ("gpt-4", "default", ...) and still be routed correctly.
+    // The client-supplied model is informational for routing *unless* it
+    // matches a model_map public_name. A binding is (public alias -> one node +
+    // one upstream model): asking for that alias must land on that node first,
+    // even when another enabled node has a better priority. Unknown values
+    // (placeholders like "gpt-4", "default", raw upstream ids) still fall back
+    // to plain priority routing.
     std::string requestedModel = req.value("model", "");
     bool stream = req.value("stream", false);
 
-    // Which upstream model should a given node use? Prefer a mapping that is
-    // bound to that node; otherwise fall back to any mapping pointing at it; if
-    // the client's model happens to match a mapping, honour that binding.
+    auto maps = db_->listModelMaps();
+    int wantNodeId = 0;
+    std::string wantUpstream;
+    if (!requestedModel.empty()) {
+        // Exact public alias first; then accept the upstream model id itself
+        // (some clients list/use the raw model rather than the alias).
+        for (auto& m : maps) {
+            if (m.publicName == requestedModel && !m.upstreamModel.empty()) {
+                wantNodeId = m.nodeId;
+                wantUpstream = m.upstreamModel;
+                break;
+            }
+        }
+        if (wantNodeId == 0) {
+            for (auto& m : maps) {
+                if (m.upstreamModel == requestedModel && !m.upstreamModel.empty()) {
+                    wantNodeId = m.nodeId;
+                    wantUpstream = m.upstreamModel;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Which upstream model should a given node use? For the node matched by the
+    // requested alias it is that alias's upstream model; otherwise the first
+    // mapping bound to the node; if the node has no binding at all, pass the
+    // client value through unchanged.
     auto modelForNode = [&](const Node& n) -> std::string {
-        auto maps = db_->listModelMaps();
+        if (n.id == wantNodeId && !wantUpstream.empty()) return wantUpstream;
         for (auto& m : maps) {
             if (m.nodeId == n.id && !m.upstreamModel.empty()) return m.upstreamModel;
         }
-        return requestedModel;   // node has no binding: pass the client value through
+        return requestedModel;
     };
 
     std::vector<std::shared_ptr<NodeState>> cands;
@@ -1341,10 +1369,23 @@ void Gateway::handleCompletion(const std::string& body, httplib::Response& res,
             if (p->failUntil.load() > now) continue;   // cooling down
             cands.push_back(p);
         }
+        // Tie-break equal priorities by id so the order matches the node table
+        // and does not depend on std::sort's unspecified ordering.
         std::sort(cands.begin(), cands.end(),
                   [](const std::shared_ptr<NodeState>& a, const std::shared_ptr<NodeState>& b) {
-                      return a->node.priority < b->node.priority;
+                      if (a->node.priority != b->node.priority)
+                          return a->node.priority < b->node.priority;
+                      return a->node.id < b->node.id;
                   });
+        // Model-matched node goes first; the remaining enabled nodes stay as
+        // ordered failover candidates. If the matched node is disabled or in
+        // cooldown it is absent from cands and routing falls back to priority.
+        if (wantNodeId > 0) {
+            std::stable_partition(cands.begin(), cands.end(),
+                [wantNodeId](const std::shared_ptr<NodeState>& p) {
+                    return p->node.id == wantNodeId;
+                });
+        }
     }
 
     RequestLog log;

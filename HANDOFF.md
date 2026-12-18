@@ -5,7 +5,7 @@ Windows x64 单 EXE 的 OpenAI 兼容 API 多节点中转工具（个人使用�
 - 监听 `0.0.0.0:8787`，Bearer Key 鉴权（可留空）
 - 客户端：DeepSeek Harness / Codex（标准 OpenAI 协议）
 - 支持 5~10 个上游节点（自建、服务器中转、反代均可），按优先级路由
-- **请求里的 `model` 是占位符**：客户端传什么都可以，实际用哪个模型由本程序按节点决定
+- **请求里的 `model`**：命中 `model_map` 的 `public_name`/`upstream_model` 时用于选定绑定节点；否则是占位符，按优先级路由，实际用哪个模型由本程序按节点决定
 - **支持两套 API**：`POST /v1/chat/completions` 和 `POST /v1/responses`（Responses API），两者共用同一套路由/重试/冷却/日志逻辑
 - **上游协议可选**：每个节点可标记为 `OpenAI` 或 `Anthropic`（如 `https://api.deepseek.com/anthropic`）。对外同时开放 `/v1/chat/completions`、`/v1/responses`、`/v1/messages` 三个入口
 - 失败自动重试 → 冷却 → 切换下一节点；SSE 流式透传；SQLite 日志 + token 统计 + 请求/响应全文
@@ -51,7 +51,7 @@ tools/            验证脚本（python/ps1），见 §7
 **schema 变更走 `Db::migrate()`**：`CREATE TABLE IF NOT EXISTS` 不会给已存在的表加列，所以新增列必须同时写进 `migrate()` 的 ALTER TABLE 列表，否则老库会报 "no such column"。
 
 ### 路由逻辑（gateway.cpp handleCompletion）
-1. **客户端传的 `model` 是纯占位符**：任何值（`gpt-4o`、`claude-3`、空串、随便编）都接受，不参与选路。
+1. **客户端传的 `model`**：命中 `model_map`（`public_name`，或等于某条映射的 `upstream_model`）时，该映射绑定的节点优先（`stable_partition` 提到候选首位，即使优先级更差）；未命中（`gpt-4o`、`claude-3`、空串、随便编）时按优先级路由。
 2. 候选节点按 priority 升序（enabled 且不在冷却期）。
 3. 对每个候选节点，用 `modelForNode()` 决定实际模型：优先取 `model_map` 中绑定到该节点的 `upstream_model`；该节点没有绑定时才把客户端的值原样透传。
 4. 非流式：每节点最多 `retriesPerNode` 次重试（Sleep i*1s）；4xx(除429) 视为硬失败直接换节点。
@@ -258,6 +258,26 @@ tools/            验证脚本（python/ps1），见 §7
 7. **流式转换器丢掉"上游无视 stream=true 返回纯 JSON"的情况**：行解析器只认 `data:` 行，纯 JSON 体（尤其带换行的美化 JSON）会被整段吞掉，客户端只收到终止事件。`StreamConvBase` 新增 `rawBuf_`（仅在没见过任何 SSE 事件时累计原始字节，上限 16MB），两个 `finish()` 的兜底改从 rawBuf_ 解析整体。
 
 图标：`resources/app.ico`（rc.exe 编进 EXE，资源管理器/任务栏）+ `resources/app_icon.png`（经 `icon.qrc` + AUTORCC 内嵌，`QApplication::setWindowIcon` 用于标题栏）。图案是"中心枢纽 + 5 个彩色节点"，对应多节点中转的语义。CMake 已开 `CMAKE_AUTORCC` 并定位 anaconda 的 rcc。
+
+### 第十三轮需求（用户反馈，已完成）：按模型名匹配绑定的节点
+
+用户现象：启用了多个节点，按模型名（`model_map` 里的客户端可见名）请求时，仍走优先级最靠前的节点，而不是该模型绑定的节点（日志：`model=qwen4-2080Ti` 却被发到 `workbuddy` 并换成 `deepseek-v4.1-flash`）。
+
+根因：第二轮把 `model` 定为纯占位符后，`handleCompletion` 只按 priority 排节点，`modelForNode()` 又只看"当前节点自己的绑定"（节点没绑定就透传客户端值），客户端传来的模型名从未用来选节点。于是 `qwen4-2080Ti → 节点 118` 的绑定只在 118 恰好被选中（优先级相同、并发排序）时才生效。
+
+修复（`src/gateway.cpp` `handleCompletion`，无 schema 变更）：
+1. 请求开始读 `model_map`，若 `requestedModel` 等于某个 `public_name`（或某个 `upstream_model`），记下 `wantNodeId`/`wantUpstream`。
+2. 候选节点排序后（priority 升序，同 priority 按 id 稳定排序），把绑定节点用 `std::stable_partition` 提到候选列表最前面 → alias 请求优先打绑定节点，**即使它的 priority 更差**；绑定节点被禁用/冷却/失败时它不在候选里（或因失败 `markFailed`），自然回退到其余启用节点按 priority 尝试。
+3. `modelForNode(node)` 对绑定节点返回该 alias 的 `upstream_model`；其他节点仍取自己的绑定，无绑定才透传客户端值。未命中任何映射的 model 值（占位符/乱填）保持原行为：按 priority 路由。
+4. 该逻辑对 `/v1/chat/completions`、`/v1/messages`、`/v1/responses` 三个入口一致（共用 `handleCompletion`），跨协议转换路径同样生效。
+
+验收：
+- `tools/test_model_routing.py 18201` ALL PASS：绑定到 priority=999 节点的 alias 请求落到该节点且 `upstream_model` 为该 alias 的绑定值；未知名字仍走 priority 最高节点；自起 `mock_upstream.py`、通过 UIA 点"重新加载"加载临时节点、结束后自动清理。
+- 手测：绑定节点挂掉（:59999）后 alias 请求自动回退到 workbuddy 返回 200；`/v1/models` 仍只列启用节点的映射；workbuddy 自身别名与未知名字行为不变。
+
+脚踩坑：UIA `InvokePattern.Invoke()` 对 Qt 按钮是**异步**的——返回时槽函数未必已在 GUI 线程执行。自动化脚本点"重新加载"后必须轮询 `/v1/models`（或 sleep）确认节点已加载再发请求；另外测试断言不要取全局最新日志行（本机可能有其他客户端同时请求网关），要按请求 id 区间 + model 过滤。
+
+注意对既有文档的修正：HANDOFF §1/§3 和 CLAUDE.md 中"model 是纯占位符、不参与选路"的说法改为"模型名命中 `model_map` 时用于选节点，未命中时按优先级"。
 
 ### 数据库变更（第八轮）
 - 新增 `recentLogMeta()`：只查元数据（不含 `req_body`/`resp_body`，用 `length()` 返回大小）。**日志表必须用这个**——之前每秒把 200 行的完整正文（每行最多 256KB）拉进 Qt 字符串，一秒几十 MB 的分配量，是崩溃的直接触发条件。正文改用 `requestById(id)` 在打开详情时按需读取。

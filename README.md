@@ -4,7 +4,7 @@ Windows x64 单 EXE 的 OpenAI 兼容 API 多节点中转工具（中文界面�
 
 ## 功能
 
-- **三个入口共用一套路由逻辑**：`/v1/chat/completions`、`/v1/responses`、`/v1/messages`。客户端传的 `model` 是纯占位符，实际模型由节点绑定决定（`model_map`）。
+- **三个入口共用一套路由逻辑**：`/v1/chat/completions`、`/v1/responses`、`/v1/messages`。`model` 命中 `model_map` 的客户端可见名（或某条映射的上游模型名）时，请求优先打到该映射绑定的节点；未命中时按优先级路由，实际上游模型由节点的绑定决定（`model_map`）。
 - **多节点优先级路由**：5~10 个上游节点按优先级排序，同节点失败重试若干次后进入冷却，自动切换下一个节点；冷却倒计时在界面上可见。
 - **真流式透传**：SSE 逐块转发，首字节前仍可故障转移（探针确认上游 200 后才提交响应）。进行中的流在界面上实时显示字节数/已生成字符数。
 - **跨协议实时转换**：客户端方言与节点协议不一致时（`/v1/messages` ↔ `/v1/chat/completions`），请求与响应双向转换，流式含完整 SSE 状态机（thinking↔reasoning_content、tool_use↔tool_calls、usage 映射、终止事件补齐）。同协议原样透传；`/v1/responses` 始终透传（上游须原生实现）。

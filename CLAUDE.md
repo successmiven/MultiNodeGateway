@@ -49,7 +49,7 @@ resources/        图标：app.ico（rc.exe 编进 EXE）+ app_icon.png（经 ic
 
 ### 核心设计决策（读多个文件才能理解的部分）
 
-- **客户端传的 `model` 是纯占位符**：任何值都接受、不参与选路。实际用哪个模型由 `modelForNode()` 按节点决定（优先取 `model_map` 绑定，无绑定才透传客户端值）。日志里 `model` 记录客户端原始值，`upstream_model` 记录实际转发值。
+- **客户端传的 `model` 用于匹配绑定，未命中时是占位符**：若值与 `model_map.public_name` 相同（或等于某条映射的 `upstream_model`），请求**先打该映射绑定的节点**（即便它优先级更差），实际转发模型用该绑定的 `upstream_model`；未命中任何映射时按优先级路由，实际模型由 `modelForNode()` 决定（优先取该节点自己的绑定，无绑定才透传客户端值）。匹配节点被禁用/冷却/失败时自动回退到其余启用节点按优先级尝试。日志里 `model` 记录客户端原始值，`upstream_model` 记录实际转发值。
 - **三套入口共用一个实现**：`handleChat` / `handleResponses` / `handleMessages` 都是薄包装，转调 `handleCompletion(body, res, logicalApi)`。真实上游路径由 `pathForNode(node, logicalApi)` 按节点的 `protocol` 字段（`openai` / `anthropic`）计算。
 - **跨协议节点做真实 wire-format 转换**（第十一轮起）：客户端方言与节点协议不一致时（`/v1/messages` ↔ `/v1/chat/completions`），请求和响应都双向转换，流式含完整 SSE 状态机（thinking↔reasoning_content、tool_use↔tool_calls、usage 字段映射、终止事件补齐）。同协议原样透传；`/v1/responses` 始终透传（上游须原生实现 Responses API）。转换判定在 `convDirFor()`，转换器在 `gateway.cpp` 的 `ConvDir` / `StreamConvBase` 一带。
 - **`/v1/models` 只列出绑定到启用节点的模型**（禁用节点的映射会被过滤，避免客户端选到不可用模型）。
@@ -84,6 +84,7 @@ resources/        图标：app.ico（rc.exe 编进 EXE）+ app_icon.png（经 ic
 - `verify_all.py <port> <key>`：主验收（模型列表、路由、真流式、token 落库、优先级路由）
 - `mock_upstream.py`：自带假上游（:18199，实现两套 API），真上游下线时用它验证 Codex 路径
 - `mock_anthropic.py`：假 Anthropic 上游（:18198，/v1/messages 流式+非流式+thinking+tool_use，打印收到的请求体），验证跨协议转换用
+- `test_model_routing.py <port>`：模型名匹配回归（alias 命中的绑定节点优先级最差也优先命中；未命中名字仍按优先级；自起 mock_upstream、经 UIA 点"重新加载"后自动清理）
 - 各功能专项：`test_responses_api.py` / `test_anthropic.py` / `test_https_upstream.py` / `test_auth.py` / `test_failover.py` / `test_live_counters.py` 等（用途见 HANDOFF.md §7 的表格）
 - `uia_click.ps1` 等 ps1：用 UI Automation 驱动 GUI 点按钮/截图。注意 Qt 控件不是原生 Win32 子窗口，必须走 UIA；右键菜单和双击必须用真实鼠标点击（UIA `InvokePattern` 对 Qt 不可靠）
 - `dbcheck.py` / `dbseed.py` / `set_settings.py` / `set_noauth.py` / `fix_settings.py`：直接读写 gateway.db 造测试数据 / 固定端口回 8787
